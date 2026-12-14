@@ -20,9 +20,11 @@ use Aurora\Modules\Contacts\Models\ContactCard;
 use Aurora\Modules\Contacts\Classes\Group;
 use Aurora\Modules\Core\Module as CoreModule;
 use Aurora\System\Exceptions\ApiException;
+use Aurora\System\Exceptions\SettingsException;
 use Aurora\System\Notifications;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Capsule\Manager as Capsule;
+use Illuminate\Database\QueryException;
 use Sabre\DAV\UUIDUtil;
 use Sabre\DAV\PropPatch;
 
@@ -281,7 +283,7 @@ class Module extends \Aurora\System\Module\AbstractModule
         return array_merge($priority_books, $non_priority_books);
     }
 
-    protected function getContactsCollection($iSortField = SortField::Name, $iSortOrder = SortOrder::ASC, $iOffset = 0, $iLimit = 20, $oFilters = null, $bWithTotalCount = true)
+    protected function getContactsCollection($iSortField = SortField::Name, $iSortOrder = SortOrder::ASC, $iOffset = 0, $iLimit = 20, $oFilters = null)
     {
         $sSortField = 'FullName';
         $sSortFieldSecond = 'ViewEmail';
@@ -320,16 +322,62 @@ class Module extends \Aurora\System\Module\AbstractModule
             ->orderBy($sSortFieldSecond, $sSortOrder)
         ;
 
-        if ($bWithTotalCount) {
-            $oFilters->addSelect(Capsule::connection()->raw('COUNT(*) OVER() as TotalCount'));
-        }
-
         $aArgs = [];
         $mResult = $oFilters->get();
 
         $this->broadcastEvent('getContactsCollection', $aArgs, $mResult);
 
         return $mResult;
+    }
+
+    protected function getContactsPage(Builder $query, $sortField, $sortOrder, $offset, $limit, $suggestions): array
+    {
+        if ($suggestions) {
+            $contacts = $this->getContactsCollection($sortField, $sortOrder, $offset, $limit, $query);
+            return [$contacts, $contacts->count()];
+        }
+
+        // The database capability is shared by all tenants.
+        $supportsCountOver = $this->oModuleSettings->GetSettingsProperty('MySQLSupportsCountOver')->Value ?? true;
+        $disabledForVersion = $this->oModuleSettings->GetSettingsProperty('WindowFunctionsDisabledForVersion')->Value ?? '';
+        $version = Api::VersionFull();
+        if ($supportsCountOver || $disabledForVersion !== $version) {
+            $windowQuery = (clone $query)->selectRaw('COUNT(*) OVER() as TotalCount');
+            try {
+                $contacts = $this->getContactsCollection($sortField, $sortOrder, $offset, $limit, $windowQuery);
+            } catch (QueryException $error) {
+                if ((int) ($error->errorInfo[1] ?? 0) !== 1064 ||
+                    !preg_match("/'(?:OVER\\s*)?\\(\\s*\\)\\s+as\\s+TotalCount\\b/i", $error->errorInfo[2] ?? '')) {
+                    throw $error;
+                }
+
+                $this->saveWindowFunctionSupport(false, $version);
+            }
+            if (isset($contacts)) {
+                if (!$supportsCountOver) {
+                    $this->saveWindowFunctionSupport(true, '');
+                }
+
+                $count = $contacts->isNotEmpty()
+                    ? (int) $contacts->first()->TotalCount
+                    : $query->toBase()->getCountForPagination();
+                return [$contacts, $count];
+            }
+        }
+
+        $count = $query->toBase()->getCountForPagination();
+        return [$this->getContactsCollection($sortField, $sortOrder, $offset, $limit, $query), $count];
+    }
+
+    private function saveWindowFunctionSupport(bool $supported, string $disabledForVersion): void
+    {
+        $this->setConfig('MySQLSupportsCountOver', $supported);
+        $this->setConfig('WindowFunctionsDisabledForVersion', $disabledForVersion);
+        try {
+            $this->saveModuleConfig();
+        } catch (SettingsException $error) {
+            Api::LogException($error);
+        }
     }
 
     /**
@@ -900,12 +948,7 @@ class Module extends \Aurora\System\Module\AbstractModule
                 }
             }
 
-            $aContactsCollection = $this->getContactsCollection($SortField, $SortOrder, $Offset, $Limit, $query, !$Suggestions);
-
-            $count = $aContactsCollection->count();
-            if (!$Suggestions && $aContactsCollection->isNotEmpty()) {
-                $count = (int) $aContactsCollection->first()->TotalCount;
-            }
+            [$aContactsCollection, $count] = $this->getContactsPage($query, $SortField, $SortOrder, $Offset, $Limit, $Suggestions);
 
             if ($Storage === StorageType::All) {
                 $personalContacsCollection = $aContactsCollection->filter(function ($contact) {
@@ -1574,8 +1617,6 @@ class Module extends \Aurora\System\Module\AbstractModule
                 ['ViewEmail', '=', $sViewEmail]
             ]);
 
-            // getContactsCollection() can't be used here: it adds a TotalCount select, and
-            // the query has no explicit select, so only TotalCount would be fetched
             $oContact = $oQuery->first();
             if ($oContact instanceof ContactCard) {
                 $card_uri = Capsule::connection()->table('adav_cards')
