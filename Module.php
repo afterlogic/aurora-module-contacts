@@ -556,7 +556,7 @@ class Module extends \Aurora\System\Module\AbstractModule
      */
     public function Export($UserId, $Storage, $Format, ?Builder $Filters = null, $GroupUUID = '', $ContactUUIDs = [], $AddressBookId = null)
     {
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
@@ -572,21 +572,23 @@ class Module extends \Aurora\System\Module\AbstractModule
             }
         }
 
+        if (!$this->canReadAddressBook($UserId, $AddressBookId)) {
+            throw new ApiException(Notifications::AccessDenied);
+        }
+
         if (is_array($ContactUUIDs)) {
             $query = $this->getGetContactsQueryBuilder($UserId, $Storage, $AddressBookId, $Filters, false, true);
+            if (count($ContactUUIDs) > 0) {
+                $query->whereIn('contacts_cards.CardId', $ContactUUIDs);
+            }
             if ($Format === 'vcf') {
-                if (count($ContactUUIDs) > 0) {
-                    $query = $query->whereIn('contacts_cards.CardId', $ContactUUIDs);
-                }
                 $rows = $query->select('carddata')->pluck('carddata')->toArray();
                 foreach ($rows as $row) {
                     $sOutput .= $row;
                 }
             } elseif ($Format === 'csv') {
                 $oSync = new Classes\Csv\Sync();
-                if (count($ContactUUIDs) === 0) {
-                    $ContactUUIDs = $query->select('CardId')->pluck('CardId')->toArray();
-                }
+                $ContactUUIDs = $query->select('contacts_cards.CardId')->pluck('contacts_cards.CardId')->toArray();
                 $aContacts = self::Decorator()->GetContactsByUids($UserId, $ContactUUIDs);
                 $sOutput = $oSync->Export($aContacts);
             }
@@ -919,11 +921,11 @@ class Module extends \Aurora\System\Module\AbstractModule
     {
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         $oUser = Api::getUserById($UserId);
         $aContacts = [];
-        if (self::Decorator()->CheckAccessToAddressBook($oUser, $AddressBookId, Access::Read)) {
+        if ($this->canReadAddressBook($UserId, $AddressBookId)) {
             $query = $this->getGetContactsQueryBuilder($UserId, $Storage, $AddressBookId, $Filters, $Suggestions);
 
             if (!empty($Search)) {
@@ -1106,7 +1108,7 @@ class Module extends \Aurora\System\Module\AbstractModule
     {
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         $aResult = array(
             'ContactCount' => 0,
@@ -1147,7 +1149,19 @@ class Module extends \Aurora\System\Module\AbstractModule
 
     public function CheckAccessToAddressBook($User, $AddressBookId, $Access = null)
     {
-        return true;
+        return $Access !== Access::Read;
+    }
+
+    private function canReadAddressBook($UserId, $AddressBookId): bool
+    {
+        if ($AddressBookId === null || $AddressBookId === 0 || $AddressBookId === '0') {
+            return true;
+        }
+
+        $id = filter_var($AddressBookId, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        $user = Api::getUserById($UserId);
+
+        return $id !== false && $user && self::Decorator()->CheckAccessToAddressBook($user, $id, Access::Read);
     }
 
     /**
@@ -1217,7 +1231,7 @@ class Module extends \Aurora\System\Module\AbstractModule
 
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         $aContacts = self::Decorator()->GetContactsByUids($UserId, [$UUID]);
 
@@ -1296,10 +1310,10 @@ class Module extends \Aurora\System\Module\AbstractModule
         $result = [];
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
         $oUser = Api::getUserById($UserId);
 
-        if (self::Decorator()->CheckAccessToAddressBook($oUser, $AddressBookId, Access::Read)) {
+        if ($this->canReadAddressBook($UserId, $AddressBookId)) {
             $filter = ContactCard::whereIn('ViewEmail', $Emails);
             $query = $this->getGetContactsQueryBuilder($UserId, $Storage, $AddressBookId, $filter);
             $result = $query->get();
@@ -1321,7 +1335,7 @@ class Module extends \Aurora\System\Module\AbstractModule
     {
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         $oUser = Api::getUserById($UserId);
 
@@ -1428,7 +1442,7 @@ class Module extends \Aurora\System\Module\AbstractModule
     {
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         $aResult = [
             'CTag' => 0,
@@ -1442,6 +1456,10 @@ class Module extends \Aurora\System\Module\AbstractModule
         ];
 
         if ($this->populateContactArguments($aArgs) || $Storage == StorageType::All) {
+            if (!$this->canReadAddressBook($UserId, $aArgs['AddressBookId'])) {
+                throw new ApiException(Notifications::AccessDenied);
+            }
+
             if ((int) $aArgs['AddressBookId'] > 0) {
                 $addressbook = Backend::Carddav()->getAddressBookById($aArgs['AddressBookId']);
 
@@ -2822,7 +2840,7 @@ class Module extends \Aurora\System\Module\AbstractModule
     {
         $aResult = [];
 
-        Api::CheckAccess($UserId);
+        Api::checkUserDataAccess($UserId);
 
         \Aurora\System\Api::checkUserRoleIsAtLeast(\Aurora\System\Enums\UserRole::NormalUser);
 
@@ -2984,7 +3002,13 @@ class Module extends \Aurora\System\Module\AbstractModule
             ->leftJoin('core_users', 'adav_addressbooks.principal_email', '=', "core_users.PublicId")
             ->where(function ($wherQuery) use ($UserId, $Storage, $AddressBookId, $query, $Suggestions) {
                 $this->prepareFiltersFromStorage($UserId, $Storage, $AddressBookId, $query, $wherQuery, $Suggestions);
+                if (!$wherQuery->getQuery()->wheres) {
+                    $wherQuery->whereRaw('1 = 0');
+                }
             });
+        if ((int) $AddressBookId > 0) {
+            $query->where('contacts_cards.AddressBookId', (int) $AddressBookId);
+        }
         if (!$withGroups) {
             $query->where('IsGroup', false);
         }
