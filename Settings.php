@@ -16,6 +16,8 @@ use Aurora\System\SettingsProperty;
  * @property bool $AllowAddressBooksManagement
  * @property bool $AllowEditTeamContactsByTenantAdmins
  * @property array $ContactsSortBy
+ * @property bool $MySQLSupportsCountOver
+ * @property string $WindowFunctionsDisabledForVersion
  */
 
 class Settings extends \Aurora\System\Module\Settings
@@ -34,6 +36,18 @@ class Settings extends \Aurora\System\Module\Settings
                 "int",
                 null,
                 "Number of contacts displayer ped page",
+            ),
+            "MySQLSupportsCountOver" => new SettingsProperty(
+                true,
+                "bool",
+                null,
+                "Whether the database supports COUNT(*) OVER() for contact counts. Automatically rechecked after an Aurora update.",
+            ),
+            "WindowFunctionsDisabledForVersion" => new SettingsProperty(
+                "",
+                "string",
+                null,
+                "Aurora version that detected an unsupported SQL window function.",
             ),
             "ImportContactsLink" => new SettingsProperty(
                 "",
