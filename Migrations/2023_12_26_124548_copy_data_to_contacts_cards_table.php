@@ -3,125 +3,152 @@
 use Afterlogic\DAV\Constants;
 use Aurora\Modules\Contacts\Models\ContactCard;
 use Aurora\System\Api;
-use Illuminate\Database\Migrations\Migration;
+use Aurora\System\Enums\LogLevel;
 use Illuminate\Database\Capsule\Manager as Capsule;
+use Illuminate\Database\Migrations\Migration;
 
 class CopyDataToContactsCardsTable extends Migration
 {
+    private const BATCH_SIZE = 100;
+    private const LOG_PREFIX = 'contacts-migration-';
+
     protected $filterByAddressBooks = false;
-    /**
-     * Run the migrations.
-     *
-     * @return void
-     */
+
     public function up()
     {
         Api::Init();
-        Capsule::connection()->table('contacts')->orderBy('Id')->chunk(100000, function ($rows) {
-            foreach ($rows as $row) {
-                try {
-                    $properties = null;
-                    $uid = $row->UUID;
-                    if (isset($row->Properties)) {
-                        $properties = json_decode($row->Properties, true);
-                        if (isset($properties['DavContacts::UID'])) {
-                            $uid = $properties['DavContacts::UID'];
-                            unset($properties['DavContacts::UID']);
-                        }
-                        if (isset($properties['DavContacts::VCardUID'])) {
-                            unset($properties['DavContacts::VCardUID']);
+        $connection = Capsule::connection();
+        $columns = ['Id', 'IdUser', 'UUID', 'ViewEmail', 'Frequency', 'Properties'];
+        $storages = [];
+        if ($this->filterByAddressBooks) {
+            $columns = array_merge($columns, ['Storage', 'AddressBookId']);
+            $storages = \Aurora\Modules\Contacts\Module::Decorator()->GetStoragesMapToAddressbooks();
+        }
+
+        $connection->table('contacts')->useWritePdo()->select($columns)
+            ->chunkById(self::BATCH_SIZE, function ($rows) use ($connection, $storages) {
+                $lookup = null;
+                $sourceProperties = [];
+                $principals = [];
+
+                foreach ($rows as $row) {
+                    $properties = $this->decodeProperties($row->Properties, $row->Id, 'source') ?? [];
+                    $uid = $properties['DavContacts::UID'] ?? $row->UUID;
+                    unset($properties['DavContacts::UID'], $properties['DavContacts::VCardUID']);
+
+                    if ($row->Frequency <= 0 && !$properties) {
+                        continue;
+                    }
+
+                    $principals[$row->IdUser] ??= Constants::PRINCIPALS_PREFIX . Api::getUserPublicIdById($row->IdUser);
+                    $sourceProperties[$row->Id] = $properties;
+
+                    // Keep the original predicates and bound values in each lookup so the database
+                    // uses the column collations (including case-insensitive email matching).
+                    $query = $connection->table('contacts_cards')
+                        ->select('contacts_cards.Id', 'contacts_cards.Properties', 'contacts_cards.Frequency')
+                        ->selectRaw('? AS SourceId', [$row->Id])
+                        ->join('adav_addressbooks', 'contacts_cards.AddressBookId', '=', 'adav_addressbooks.id')
+                        ->join('adav_cards', 'contacts_cards.CardId', '=', 'adav_cards.id')
+                        ->where('adav_addressbooks.principaluri', $principals[$row->IdUser])
+                        ->where('contacts_cards.ViewEmail', $row->ViewEmail)
+                        ->where('adav_cards.uri', $uid . '.vcf');
+
+                    if ($this->filterByAddressBooks) {
+                        if (isset($storages[$row->Storage])) {
+                            if ($storages[$row->Storage]) {
+                                $query->where('adav_addressbooks.uri', $storages[$row->Storage]);
+                            }
+                        } elseif ($row->AddressBookId) {
+                            $query->join('contacts_addressbooks', 'contacts_addressbooks.UUID', '=', 'adav_addressbooks.uri')
+                                ->where('contacts_addressbooks.Id', $row->AddressBookId);
                         }
                     }
 
-                    $userPublicId = Api::getUserPublicIdById($row->IdUser);
-                    $userPrincipal = Constants::PRINCIPALS_PREFIX . $userPublicId;
-
-                    Api::Log('Source contact: ', \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                    Api::Log('  Contact.Id: ' . $row->Id, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-
-                    if ($row->Frequency > 0 || (isset($properties) && is_array($properties) && count($properties) > 0)) {
-                        Api::Log('  Contact.UUID: ' . $uid, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                        Api::Log('  Contact.ViewEmail: ' . $row->ViewEmail, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                        Api::Log('  User.PublicId: ' . $userPublicId, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-
-                        $query = Capsule::connection()->table('contacts_cards')
-                            ->select('contacts_cards.Id', 'contacts_cards.CardId', 'contacts_cards.Properties')
-                            ->join('adav_addressbooks', 'contacts_cards.AddressBookId', '=', 'adav_addressbooks.id')
-                            ->join('adav_cards', 'contacts_cards.CardId', '=', 'adav_cards.id')
-                            ->where('adav_addressbooks.principaluri', $userPrincipal)
-                            ->where('contacts_cards.ViewEmail', $row->ViewEmail)
-                            ->where('adav_cards.uri', $uid . '.vcf');
-
-                        if ($this->filterByAddressBooks) {
-                            $storage = $row->Storage;
-                            $storagesMapToAddressbooks = \Aurora\Modules\Contacts\Module::Decorator()->GetStoragesMapToAddressbooks();
-                            $addressbookUri = null;
-                            $isCustomAddressBook = false;
-                            if (isset($storagesMapToAddressbooks[$storage])) {
-                                $addressbookUri = $storagesMapToAddressbooks[$storage];
-                            } elseif ($row->AddressBookId) {
-                                $isCustomAddressBook = true;
-                            }
-
-                            if ($isCustomAddressBook) {
-                                Api::Log('  Custom addressbook (id): ' . $row->AddressBookId, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                $query->join('contacts_addressbooks', 'contacts_addressbooks.UUID', '=', 'adav_addressbooks.uri')
-                                    ->where('contacts_addressbooks.Id', $row->AddressBookId);
-                            } elseif ($addressbookUri) {
-                                Api::Log('  Dav addressbook (uri): ' . $addressbookUri, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                $query->where('adav_addressbooks.uri', $addressbookUri);
-                            }
-                        }
-                        $cardsInfo = $query->get();
-
-                        if (count($cardsInfo) > 0) {
-                            foreach ($cardsInfo as $info) {
-                                Api::Log('Destination contact card:', \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                Api::Log('  ContactCard.Id: ' . $info->Id, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                Api::Log('  ContactCard.CardId: ' . $info->CardId, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-
-                                $update = [];
-                                if (isset($properties) && is_array($properties) && count($properties) > 0) {
-                                    Api::Log('  Source properties (count): ' . count($properties), \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                    if (isset($info->Properties)) {
-                                        $oldProperties = \json_decode($info->Properties, true);
-                                        $properties = array_merge($oldProperties, $properties);
-                                    }
-                                    Api::Log('  Result properties (count): ' . count($properties), \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                    $update['Properties'] = \json_encode($properties);
-                                }
-                                if ($row->Frequency > 0) {
-                                    Api::Log('  Frequency: ' . $row->Frequency, \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                    $update['Frequency'] = $row->Frequency;
-                                }
-                                if (count($update) > 0) {
-                                    if (!!ContactCard::where('Id', $info->Id)->update($update)) {
-                                        Api::Log('Contact data migrated successfuly!', \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                                    }
-                                }
-                            }
-                        } else {
-                            Api::Log('No destination contact cards were found', \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-                        }
+                    if ($lookup === null) {
+                        $lookup = $query->useWritePdo();
                     } else {
-                        Api::Log('No contact data to migrate', \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
+                        $lookup->unionAll($query);
                     }
-                } catch (\Exception $e) {
-                    Api::Log('Contact migration exception', \Aurora\System\Enums\LogLevel::Error, 'contacts-migration-');
-                    Api::LogObject($row, \Aurora\System\Enums\LogLevel::Error, 'contacts-migration-');
-                    Api::Log($e->getMessage(), \Aurora\System\Enums\LogLevel::Error, 'contacts-migration-');
-                    // \Aurora\System\Api::LogException($e, \Aurora\System\Enums\LogLevel::Error, 'contacts-migration-');
                 }
 
-                Api::Log('', \Aurora\System\Enums\LogLevel::Full, 'contacts-migration-');
-            }
-        });
+                if ($lookup !== null) {
+                    $matches = $lookup->get()->groupBy('SourceId');
+                    $currentCards = [];
+
+                    // Preserve source order when several legacy rows match the same destination.
+                    foreach ($rows as $row) {
+                        foreach ($matches->get($row->Id, []) as $card) {
+                            $current = $currentCards[$card->Id] ?? [
+                                'Properties' => $card->Properties,
+                                'Frequency' => $card->Frequency,
+                            ];
+                            $changes = $this->buildChanges($row, $sourceProperties[$row->Id], $current);
+                            if (!$changes) {
+                                continue;
+                            }
+
+                            try {
+                                ContactCard::where('Id', $card->Id)->update($changes);
+                                $currentCards[$card->Id] = array_replace($current, $changes);
+                            } catch (\Illuminate\Database\QueryException $error) {
+                                if (!in_array(substr((string) $error->getCode(), 0, 2), ['22', '23'], true)) {
+                                    throw $error;
+                                }
+
+                                Api::Log(
+                                    sprintf('Contact.Id: %d; could not update card %d (SQLSTATE %s)', $row->Id, $card->Id, $error->getCode()),
+                                    LogLevel::Error,
+                                    self::LOG_PREFIX
+                                );
+                            }
+                        }
+                    }
+                }
+
+                Api::Log('Batch processed. Contact.Id: ' . $rows->last()->Id, LogLevel::Full, self::LOG_PREFIX);
+            }, 'Id');
     }
 
-    /**
-     * Reverse the migrations.
-     *
-     * @return void
-     */
+    private function decodeProperties(?string $json, int $contactId, string $location): ?array
+    {
+        if ($json === null) {
+            return [];
+        }
+
+        $properties = json_decode($json, true);
+        if (!is_array($properties)) {
+            Api::Log(
+                sprintf('Contact.Id: %d; invalid %s properties', $contactId, $location),
+                LogLevel::Error,
+                self::LOG_PREFIX
+            );
+
+            return null;
+        }
+
+        return $properties;
+    }
+
+    private function buildChanges($row, array $properties, array $current): array
+    {
+        $changes = [];
+        if ($properties) {
+            $existing = $this->decodeProperties($current['Properties'], $row->Id, 'destination');
+            if ($existing !== null) {
+                $updated = array_replace($existing, $properties);
+                if ($updated !== $existing) {
+                    $changes['Properties'] = json_encode($updated, JSON_THROW_ON_ERROR);
+                }
+            }
+        }
+
+        if ($row->Frequency > 0 && (int) $row->Frequency !== (int) $current['Frequency']) {
+            $changes['Frequency'] = $row->Frequency;
+        }
+
+        return $changes;
+    }
+
     public function down() {}
 }
